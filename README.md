@@ -11,6 +11,8 @@ There is no generations, file, engine or platform dependency. The default is
 checked; checking is independent of the base allocator. The default radix width
 is 64. See [API](dev-docs/API.md), [design](dev-docs/DESIGN.md),
 [probe comparison](dev-docs/PROBE_COMPARISON.md) and [validation](dev-docs/VALIDATION.md).
+The optional [generations integration](dev-docs/GENERATIONS_INTEGRATION.md)
+tests real segment-pointer locations and owner-root publication over heap segments.
 
 ```cpp
 #include <gyldan/object_table/table_store.h>
@@ -65,3 +67,8 @@ gyldan-testing enables extended checks. Without it, or with
 `GYLDAN_OBJECT_TABLE_USE_TESTING_SUPPORT=OFF`, the portable model suite needs
 only the three production dependencies and GoogleTest. No GitHub Actions
 workflow is introduced or required.
+
+Enable the additional generations tests with
+`-DGYLDAN_OBJECT_TABLE_TEST_GENERATIONS=ON` and supply gyldan-generations as a
+test dependency. The installed production target keeps its original three
+dependencies; generations is not required by the standalone model consumer.

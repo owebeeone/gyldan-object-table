@@ -203,6 +203,13 @@ private:
         if (!access->valid.load(std::memory_order_acquire) || access->epoch != epoch) {
             throw store::InvalidReference(store::ReferenceFault::holder_not_own);
         }
+        // A live transaction may already be frozen for publication retry.
+        // Keep provider write authority in force through the adapter instead
+        // of trusting its number/life stamp alone. During initialization the
+        // outer provider operation already holds that authority.
+        if (!access->location.is_null()) {
+            static_cast<void>(access->location.write_bytes(*epoch->base));
+        }
     }
     struct Opened { Header metadata; std::span<const std::byte> bytes; };
     template<class View> Opened open_envelope(const Bytes& location, const View& view) const {

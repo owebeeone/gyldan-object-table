@@ -4,6 +4,10 @@
 owner-held table state, first-write copying, current stored-reference access,
 fixed-object forwarding and independent checking. See [API.md](API.md) for the
 selected interface and [PROBE_COMPARISON.md](PROBE_COMPARISON.md) for provenance.
+The original standalone matrix below remains the baseline. The subsequent
+[generations integration](GENERATIONS_INTEGRATION.md) adds conformance,
+rollover/abandonment and actual owner-root publication checks: all 125 pass in
+Debug/Release on eleven environments, plus Clang ASan/UBSan.
 
 ## GCI matrix
 
@@ -101,10 +105,11 @@ remain active through GoogleTest. GCI excludes scratch directories from bundles.
 
 ## Limits
 
-These are heap-provider and API-composition results. Real generations segment
-rollover, sealing, allocator reuse, cross-process views and engine publication
-of the complete root bundle remain consumer integration checks. No native
-database durability or reclamation result is claimed.
+These baseline results use simple heap providers. The subsequent generations
+integration verifies real heap-segment rollover, abandonment/reuse and complete
+table-state root publication. Native sealing, cross-process views and Engine's
+complete root bundle remain consumer integration checks. No native database
+durability or reclamation result is claimed.
 
 Failed preparation can leave unreachable allocations until base abandonment;
 logical table/ID state remains unchanged. Deterministic journal retry abandons

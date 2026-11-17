@@ -146,6 +146,9 @@ missing copied references are refused in both checking forms. The checked form
 distinguishes wrong type/size; zero type or creation stamp is
 `base::Damaged(unknown_kind)`. Bounds and alignment precede typed access.
 
-Full generations-backed readiness still requires real segment rollover,
-publication sealing and reclamation integration. Those are not simulated by
-claiming that the heap providers establish durable or cross-process behavior.
+The optional [generations integration](GENERATIONS_INTEGRATION.md) exercises
+real heap-segment rollover, abandonment/reuse and complete owner-root publication.
+Publication retry freezes are enforced through the base provider's write
+authority whenever an adapter lease is validated. Native publication sealing,
+durability, reclamation and cross-process integration remain separate; heap
+results do not establish them.
