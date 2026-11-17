@@ -9,36 +9,42 @@
 namespace gyldan::object_table::detail {
 // Writer-built, append-only diagnostic index. Readers follow a bounded number
 // of address digits, never a database-sized search. Nodes live with the table.
-template<class Value> class AddressIndex {
+template <class Value> class AddressIndex {
     static constexpr unsigned bits = std::numeric_limits<std::uintptr_t>::digits;
     static constexpr unsigned levels = bits / 4;
+
     struct Node {
-        std::array<std::atomic<Node*>, 16> children{};
-        std::atomic<Value*> value{};
-        std::atomic<Value*> maximum{};
+        std::array<std::atomic<Node *>, 16> children{};
+        std::atomic<Value *> value{};
+        std::atomic<Value *> maximum{};
     };
+
     Node root_;
     std::vector<std::unique_ptr<Node>> nodes_;
-    static void refresh(Node* node, unsigned level) noexcept {
-        Value* maximum = nullptr;
+
+    static void refresh(Node *node, unsigned level) noexcept {
+        Value *maximum = nullptr;
         if (level == levels) {
             maximum = node->value.load(std::memory_order_acquire);
         } else {
             for (unsigned digit = 16; digit > 0; --digit) {
-                if (auto* child = node->children[digit - 1].load(std::memory_order_acquire)) {
+                if (auto *child = node->children[digit - 1].load(std::memory_order_acquire)) {
                     maximum = child->maximum.load(std::memory_order_acquire);
-                    if (maximum != nullptr) { break; }
+                    if (maximum != nullptr) {
+                        break;
+                    }
                 }
             }
         }
         node->maximum.store(maximum, std::memory_order_release);
     }
+
     // Remove allocation starts covered by a replacement allocation. Only the
     // two boundary paths need descent; whole interior subtries are detached in
     // constant time. Their nodes stay alive for readers already traversing
     // them. Work is bounded by address digits, not the number of old records.
-    static void clear(Node* node, unsigned level, std::uintptr_t prefix,
-        std::uintptr_t first, std::uintptr_t last) noexcept {
+    static void clear(Node *node, unsigned level, std::uintptr_t prefix, std::uintptr_t first,
+                      std::uintptr_t last) noexcept {
         if (level == levels) {
             node->value.store(nullptr, std::memory_order_release);
             node->maximum.store(nullptr, std::memory_order_release);
@@ -49,9 +55,13 @@ template<class Value> class AddressIndex {
         for (unsigned digit = 0; digit < 16; ++digit) {
             const auto low = prefix | (static_cast<std::uintptr_t>(digit) << shift);
             const auto high = low | suffix;
-            if (high < first || low > last) { continue; }
-            auto* child = node->children[digit].load(std::memory_order_acquire);
-            if (child == nullptr) { continue; }
+            if (high < first || low > last) {
+                continue;
+            }
+            auto *child = node->children[digit].load(std::memory_order_acquire);
+            if (child == nullptr) {
+                continue;
+            }
             if (first <= low && high <= last) {
                 node->children[digit].store(nullptr, std::memory_order_release);
             } else {
@@ -60,34 +70,43 @@ template<class Value> class AddressIndex {
         }
         refresh(node, level);
     }
-    static Value* greatest(Node* node, unsigned level) noexcept {
+
+    static Value *greatest(Node *node, unsigned level) noexcept {
         static_cast<void>(level);
         return node->maximum.load(std::memory_order_acquire);
     }
-    static Value* floor(Node* node, std::uintptr_t address, unsigned level) noexcept {
-        if (level == levels) { return node->value.load(std::memory_order_acquire); }
+
+    static Value *floor(Node *node, std::uintptr_t address, unsigned level) noexcept {
+        if (level == levels) {
+            return node->value.load(std::memory_order_acquire);
+        }
         const auto shift = bits - (level + 1) * 4;
         const auto digit = static_cast<unsigned>((address >> shift) & 15U);
-        if (auto* child = node->children[digit].load(std::memory_order_acquire)) {
-            if (auto* value = floor(child, address, level + 1)) { return value; }
+        if (auto *child = node->children[digit].load(std::memory_order_acquire)) {
+            if (auto *value = floor(child, address, level + 1)) {
+                return value;
+            }
         }
         for (unsigned smaller = digit; smaller > 0; --smaller) {
-            if (auto* child = node->children[smaller - 1].load(std::memory_order_acquire)) {
-                if (auto* value = greatest(child, level + 1)) { return value; }
+            if (auto *child = node->children[smaller - 1].load(std::memory_order_acquire)) {
+                if (auto *value = greatest(child, level + 1)) {
+                    return value;
+                }
             }
         }
         return nullptr;
     }
-public:
-    void insert(std::uintptr_t address, Value* value) {
-        auto* node = &root_;
-        std::array<Node*, levels + 1> path{};
+
+  public:
+    void insert(std::uintptr_t address, Value *value) {
+        auto *node = &root_;
+        std::array<Node *, levels + 1> path{};
         path[0] = node;
         // Finish every fallible allocation before changing visible records.
         // Empty path nodes published here do not change any lookup result.
         for (unsigned level = 0; level < levels; ++level) {
             const auto digit = static_cast<unsigned>((address >> (bits - (level + 1) * 4)) & 15U);
-            auto* child = node->children[digit].load(std::memory_order_relaxed);
+            auto *child = node->children[digit].load(std::memory_order_relaxed);
             if (child == nullptr) {
                 auto fresh = std::make_unique<Node>();
                 child = fresh.get();
@@ -100,7 +119,8 @@ public:
         if (value->size > 1 && address != std::numeric_limits<std::uintptr_t>::max()) {
             const auto remaining = std::numeric_limits<std::uintptr_t>::max() - address;
             const auto extent = value->size - 1;
-            const auto last = extent > remaining ? std::numeric_limits<std::uintptr_t>::max() : address + extent;
+            const auto last =
+                extent > remaining ? std::numeric_limits<std::uintptr_t>::max() : address + extent;
             clear(&root_, 0, 0, address + 1, last);
         }
         node->value.store(value, std::memory_order_release);
@@ -108,12 +128,15 @@ public:
             refresh(path[level - 1], level - 1);
         }
     }
-    Value* containing(const void* pointer, std::size_t extent) const noexcept {
+
+    Value *containing(const void *pointer, std::size_t extent) const noexcept {
         const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-        auto* value = floor(const_cast<Node*>(&root_), address, 0);
+        auto *value = floor(const_cast<Node *>(&root_), address, 0);
         if (value == nullptr || address < value->first || address - value->first > value->size ||
-            extent > value->size - (address - value->first)) { return nullptr; }
+            extent > value->size - (address - value->first)) {
+            return nullptr;
+        }
         return value;
     }
 };
-}
+} // namespace gyldan::object_table::detail

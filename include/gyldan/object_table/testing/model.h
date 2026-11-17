@@ -10,12 +10,15 @@ struct ModelRecord {
     static constexpr auto store_type = store::ObjectType::named("account");
     detail::Word value{};
 };
+
 // Only the world's allocation provider and four lifecycle calls are used.
 // Counter, damage and allocation-failure fixtures belong to local tests.
-template<class World> class TableAgainstModel : public ::testing::Test {
+template <class World> class TableAgainstModel : public ::testing::Test {
     static_assert(store::StoreWorld<World>);
 };
+
 TYPED_TEST_SUITE_P(TableAgainstModel);
+
 TYPED_TEST_P(TableAgainstModel, RetainedSnapshotsAndOpenChanges) {
     using W = TypeParam;
     using S = TableStore<typename W::store>;
@@ -33,7 +36,7 @@ TYPED_TEST_P(TableAgainstModel, RetainedSnapshotsAndOpenChanges) {
         typename S::transaction tx(table, base_tx, state);
         for (unsigned step = 0; step < 90; ++step) {
             if (references.empty() || random() % 3 == 0) {
-                auto ref = Ref::create(tx, [&](auto& record) { record.value = generation; }).ref;
+                auto ref = Ref::create(tx, [&](auto &record) { record.value = generation; }).ref;
                 model[ref.id()] = generation;
                 references.push_back(ref);
             } else {
@@ -46,7 +49,7 @@ TYPED_TEST_P(TableAgainstModel, RetainedSnapshotsAndOpenChanges) {
                     model.erase(found);
                     EXPECT_THROW(ref.read(tx), store::InvalidReference);
                 } else {
-                    ref.write(tx).with_object([&](auto& record) { record.value = generation; });
+                    ref.write(tx).with_object([&](auto &record) { record.value = generation; });
                     EXPECT_EQ(ref.read(tx).value.value(), generation);
                     found->second = generation;
                 }
@@ -59,11 +62,15 @@ TYPED_TEST_P(TableAgainstModel, RetainedSnapshotsAndOpenChanges) {
     for (std::size_t snapshot = 0; snapshot < snapshots.size(); ++snapshot) {
         for (const auto ref : references) {
             const auto found = expected[snapshot].find(ref.id());
-            if (found == expected[snapshot].end()) { EXPECT_THROW(ref.read(snapshots[snapshot]), store::InvalidReference); }
-            else { EXPECT_EQ(ref.read(snapshots[snapshot]).value.value(), found->second); }
+            if (found == expected[snapshot].end()) {
+                EXPECT_THROW(ref.read(snapshots[snapshot]), store::InvalidReference);
+            } else {
+                EXPECT_EQ(ref.read(snapshots[snapshot]).value.value(), found->second);
+            }
         }
     }
 }
+
 TYPED_TEST_P(TableAgainstModel, AbandonAndUnexportedState) {
     using W = TypeParam;
     using S = TableStore<typename W::store>;
@@ -75,14 +82,14 @@ TYPED_TEST_P(TableAgainstModel, AbandonAndUnexportedState) {
     {
         auto base_tx = W::begin(*base);
         typename S::transaction tx(table, base_tx, state);
-        abandoned = Ref::create(tx, [](auto&) {}).ref;
+        abandoned = Ref::create(tx, [](auto &) {}).ref;
         W::abandon(*base, std::move(base_tx));
         table.discarded(tx);
     }
     {
         auto base_tx = W::begin(*base);
         typename S::transaction tx(table, base_tx, state);
-        EXPECT_EQ(Ref::create(tx, [](auto&) {}).ref.id(), abandoned.id());
+        EXPECT_EQ(Ref::create(tx, [](auto &) {}).ref.id(), abandoned.id());
         // Publish base allocations while deliberately retaining the old table
         // state: no object or next ID becomes part of the owner-root state.
         table.complete(tx, W::publish(*base, std::move(base_tx)), state);
@@ -90,9 +97,11 @@ TYPED_TEST_P(TableAgainstModel, AbandonAndUnexportedState) {
     auto base_tx = W::begin(*base);
     typename S::transaction tx(table, base_tx, state);
     EXPECT_THROW(abandoned.read(tx), store::InvalidReference);
-    EXPECT_EQ(Ref::create(tx, [](auto&) {}).ref.id(), abandoned.id());
+    EXPECT_EQ(Ref::create(tx, [](auto &) {}).ref.id(), abandoned.id());
     W::abandon(*base, std::move(base_tx));
     table.discarded(tx);
 }
-REGISTER_TYPED_TEST_SUITE_P(TableAgainstModel, RetainedSnapshotsAndOpenChanges, AbandonAndUnexportedState);
-}
+
+REGISTER_TYPED_TEST_SUITE_P(TableAgainstModel, RetainedSnapshotsAndOpenChanges,
+                            AbandonAndUnexportedState);
+} // namespace gyldan::object_table::testing
