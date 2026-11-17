@@ -3,6 +3,9 @@
 17 November 2026. Optional test integration; production dependencies and the
 persistent object-table format are unchanged. This is heap-backed segment
 integration, not native mapped-file or sealing acceptance.
+The 125-check result below records the initial integration. The subsequent
+[fix validation](FIX_VALIDATION.md) extends it to 132 with address-reuse and
+canonical null-assignment regressions.
 
 ## Binding and owner protocol
 

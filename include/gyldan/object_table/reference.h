@@ -75,7 +75,7 @@ template<class T, class S, bool Copied> class StoredRef {
             field_ = value.is_null() ? std::uint64_t{0} : base::NumberAccess::raw(value.id());
         } else {
             if (value.is_null()) {
-                Field null;
+                Field null{};
                 store::LayoutAccess::clone_field(field_, null);
             } else {
                 store::LayoutAccess::clone_field(field_, *value.encoded_);

@@ -7,6 +7,9 @@
 #include "allocation_probe.h"
 #include <thread>
 #include <atomic>
+#include <deque>
+#include <map>
+#include <random>
 
 namespace ot = gyldan::object_table;
 namespace gs = gyldan::store;
@@ -463,6 +466,88 @@ TEST(Checking, AbandonedFixedReferenceCannotReviveInLaterWriter) {
     auto holder = PlainBase::fixed_ref<Link<PlainBase>>::create(retry);
     EXPECT_EQ(reference_reason([&] { holder.object.slot(&Link<PlainBase>::fixed).store(abandoned); }), gs::ReferenceFault::used_after_transaction);
     EXPECT_TRUE(holder.ref.read(retry)->fixed.load(retry).is_null());
+}
+
+struct IndexRecord { std::uintptr_t first; std::size_t size; };
+TEST(AddressReuse, LargerReplacementRemovesInteriorStartsAndKeepsNeighbors) {
+    alignas(4096) std::array<std::byte, 16384> memory{};
+    const auto start = reinterpret_cast<std::uintptr_t>(memory.data());
+    ot::detail::AddressIndex<IndexRecord> index;
+    IndexRecord left{start, 32}, right{start + 12000, 64};
+    std::array<IndexRecord, 4> obsolete{{{start + 256, 32}, {start + 512, 64}, {start + 2048, 128}, {start + 4096, 512}}};
+    index.insert(left.first, &left); index.insert(right.first, &right);
+    for (auto& record : obsolete) { index.insert(record.first, &record); }
+    IndexRecord replacement{start + 128, 8192};
+    index.insert(replacement.first, &replacement);
+    for (const auto& record : obsolete) {
+        EXPECT_EQ(index.containing(reinterpret_cast<const void*>(record.first + 8), 8), &replacement);
+    }
+    EXPECT_EQ(index.containing(memory.data(), 8), &left);
+    EXPECT_EQ(index.containing(memory.data() + 12008, 8), &right);
+    EXPECT_EQ(index.containing(memory.data() + 8319, 1), &replacement);
+    EXPECT_EQ(index.containing(memory.data() + 8319, 2), nullptr);
+    IndexRecord smaller{replacement.first, 16};
+    index.insert(smaller.first, &smaller);
+    EXPECT_EQ(index.containing(memory.data() + 128, 16), &smaller);
+    EXPECT_EQ(index.containing(memory.data() + 256, 8), nullptr);
+    EXPECT_EQ(index.containing(memory.data() + 12008, 8), &right);
+}
+TEST(AddressReuse, RandomReplacementMatchesIndependentOrderedModel) {
+    alignas(4096) std::array<std::byte, 65536> memory{};
+    const auto start = reinterpret_cast<std::uintptr_t>(memory.data());
+    ot::detail::AddressIndex<IndexRecord> index;
+    std::deque<IndexRecord> records;
+    std::map<std::uintptr_t, IndexRecord*> model;
+    std::mt19937_64 random(70031);
+    for (unsigned operation = 0; operation < 1500; ++operation) {
+        const auto offset = static_cast<std::size_t>(random() % 60000);
+        const auto extent = static_cast<std::size_t>(random() % 4096 + 1);
+        records.push_back({start + offset, extent});
+        auto* record = &records.back();
+        model.erase(model.upper_bound(record->first), model.lower_bound(record->first + record->size));
+        model[record->first] = record;
+        index.insert(record->first, record);
+        for (unsigned query = 0; query < 32; ++query) {
+            const auto where = static_cast<std::size_t>(random() % memory.size());
+            const auto bytes = static_cast<std::size_t>(random() % 17);
+            auto found = model.upper_bound(start + where);
+            IndexRecord* expected = nullptr;
+            if (found != model.begin()) {
+                --found;
+                const auto distance = start + where - found->first;
+                if (distance <= found->second->size && bytes <= found->second->size - distance) { expected = found->second; }
+            }
+            ASSERT_EQ(index.containing(memory.data() + where, bytes), expected) << operation << ':' << query;
+        }
+    }
+}
+TEST(AddressReuse, FailedPreparationPreservesAllOldLookups) {
+    alignas(4096) std::array<std::byte, 16384> memory{};
+    const auto start = reinterpret_cast<std::uintptr_t>(memory.data());
+    bool reached_success = false;
+    unsigned failures = 0;
+    for (unsigned ordinal = 1; ordinal <= 64; ++ordinal) {
+        ot::detail::AddressIndex<IndexRecord> index;
+        IndexRecord old{start + 4096, 64}, survivor{start + 12000, 64};
+        IndexRecord replacement{start + 128, 8192};
+        index.insert(old.first, &old); index.insert(survivor.first, &survivor);
+        bool failed = false;
+        begin_allocation_probe(gs::CreationOrdinal::of(ordinal));
+        try { index.insert(replacement.first, &replacement); } catch (const std::bad_alloc&) { failed = true; }
+        end_allocation_probe();
+        if (failed) {
+            ++failures;
+            EXPECT_EQ(index.containing(memory.data() + 4104, 8), &old);
+            EXPECT_EQ(index.containing(memory.data() + 136, 8), nullptr);
+        } else {
+            EXPECT_EQ(index.containing(memory.data() + 4104, 8), &replacement);
+            reached_success = true;
+        }
+        EXPECT_EQ(index.containing(memory.data() + 12008, 8), &survivor);
+        if (reached_success) { break; }
+    }
+    EXPECT_GT(failures, 0U);
+    EXPECT_TRUE(reached_success);
 }
 
 }

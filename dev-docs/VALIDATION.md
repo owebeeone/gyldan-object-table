@@ -8,6 +8,8 @@ The original standalone matrix below remains the baseline. The subsequent
 [generations integration](GENERATIONS_INTEGRATION.md) adds conformance,
 rollover/abandonment and actual owner-root publication checks: all 125 pass in
 Debug/Release on eleven environments, plus Clang ASan/UBSan.
+The subsequent [fix validation](FIX_VALIDATION.md) adds address-reuse and null
+assignment regressions, bringing the integration suite to 132 checks.
 
 ## GCI matrix
 

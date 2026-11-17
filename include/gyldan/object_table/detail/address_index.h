@@ -19,6 +19,47 @@ template<class Value> class AddressIndex {
     };
     Node root_;
     std::vector<std::unique_ptr<Node>> nodes_;
+    static void refresh(Node* node, unsigned level) noexcept {
+        Value* maximum = nullptr;
+        if (level == levels) {
+            maximum = node->value.load(std::memory_order_acquire);
+        } else {
+            for (unsigned digit = 16; digit > 0; --digit) {
+                if (auto* child = node->children[digit - 1].load(std::memory_order_acquire)) {
+                    maximum = child->maximum.load(std::memory_order_acquire);
+                    if (maximum != nullptr) { break; }
+                }
+            }
+        }
+        node->maximum.store(maximum, std::memory_order_release);
+    }
+    // Remove allocation starts covered by a replacement allocation. Only the
+    // two boundary paths need descent; whole interior subtries are detached in
+    // constant time. Their nodes stay alive for readers already traversing
+    // them. Work is bounded by address digits, not the number of old records.
+    static void clear(Node* node, unsigned level, std::uintptr_t prefix,
+        std::uintptr_t first, std::uintptr_t last) noexcept {
+        if (level == levels) {
+            node->value.store(nullptr, std::memory_order_release);
+            node->maximum.store(nullptr, std::memory_order_release);
+            return;
+        }
+        const auto shift = bits - (level + 1) * 4;
+        const auto suffix = (std::uintptr_t{1} << shift) - 1;
+        for (unsigned digit = 0; digit < 16; ++digit) {
+            const auto low = prefix | (static_cast<std::uintptr_t>(digit) << shift);
+            const auto high = low | suffix;
+            if (high < first || low > last) { continue; }
+            auto* child = node->children[digit].load(std::memory_order_acquire);
+            if (child == nullptr) { continue; }
+            if (first <= low && high <= last) {
+                node->children[digit].store(nullptr, std::memory_order_release);
+            } else {
+                clear(child, level + 1, low, first, last);
+            }
+        }
+        refresh(node, level);
+    }
     static Value* greatest(Node* node, unsigned level) noexcept {
         static_cast<void>(level);
         return node->maximum.load(std::memory_order_acquire);
@@ -40,6 +81,10 @@ template<class Value> class AddressIndex {
 public:
     void insert(std::uintptr_t address, Value* value) {
         auto* node = &root_;
+        std::array<Node*, levels + 1> path{};
+        path[0] = node;
+        // Finish every fallible allocation before changing visible records.
+        // Empty path nodes published here do not change any lookup result.
         for (unsigned level = 0; level < levels; ++level) {
             const auto digit = static_cast<unsigned>((address >> (bits - (level + 1) * 4)) & 15U);
             auto* child = node->children[digit].load(std::memory_order_relaxed);
@@ -50,16 +95,17 @@ public:
                 node->children[digit].store(child, std::memory_order_release);
             }
             node = child;
+            path[level + 1] = node;
+        }
+        if (value->size > 1 && address != std::numeric_limits<std::uintptr_t>::max()) {
+            const auto remaining = std::numeric_limits<std::uintptr_t>::max() - address;
+            const auto extent = value->size - 1;
+            const auto last = extent > remaining ? std::numeric_limits<std::uintptr_t>::max() : address + extent;
+            clear(&root_, 0, 0, address + 1, last);
         }
         node->value.store(value, std::memory_order_release);
-        node = &root_;
-        for (unsigned level = 0; level <= levels; ++level) {
-            auto* previous = node->maximum.load(std::memory_order_relaxed);
-            if (previous == nullptr || previous->first <= address) { node->maximum.store(value, std::memory_order_release); }
-            if (level < levels) {
-                const auto digit = static_cast<unsigned>((address >> (bits - (level + 1) * 4)) & 15U);
-                node = node->children[digit].load(std::memory_order_relaxed);
-            }
+        for (unsigned level = levels + 1; level > 0; --level) {
+            refresh(path[level - 1], level - 1);
         }
     }
     Value* containing(const void* pointer, std::size_t extent) const noexcept {

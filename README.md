@@ -13,6 +13,8 @@ is 64. See [API](dev-docs/API.md), [design](dev-docs/DESIGN.md),
 [probe comparison](dev-docs/PROBE_COMPARISON.md) and [validation](dev-docs/VALIDATION.md).
 The optional [generations integration](dev-docs/GENERATIONS_INTEGRATION.md)
 tests real segment-pointer locations and owner-root publication over heap segments.
+The subsequent [fix validation](dev-docs/FIX_VALIDATION.md) covers address reuse
+and canonical null stored-reference assignment.
 
 ```cpp
 #include <gyldan/object_table/table_store.h>

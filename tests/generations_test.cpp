@@ -6,6 +6,12 @@
 #include <gyldan/store/testing/allocation_conformance.h>
 #include <gyldan/store/testing/copying_conformance.h>
 
+namespace generation_table_test { template<class S> struct NullHolder; }
+namespace gyldan::store {
+template<class S, class P> requires (!std::same_as<P, void>)
+struct ObjectLayout<::generation_table_test::NullHolder<S>, P> : MemberLayout<::generation_table_test::NullHolder<S>, P,
+    &::generation_table_test::NullHolder<S>::target> {};
+}
 namespace generation_table_test {
 namespace g = gyldan::generations;
 namespace s = gyldan::store;
@@ -78,6 +84,10 @@ template<class BaseTx> void rollover(BaseTx& tx) {
     }
     ASSERT_GT(tx.mark().segment(), starting);
 }
+template<class S> struct NullHolder {
+    static constexpr auto store_type = s::ObjectType::named("nullhold");
+    typename S::template stored_fixed_ref<Record> target;
+};
 template<class S> class Integration : public ::testing::Test {};
 TYPED_TEST_SUITE(Integration, Owners);
 
@@ -208,6 +218,35 @@ TYPED_TEST(Integration, ConcurrentReadersAcquireCompletePublishedRootBundles) {
     reader.join();
     EXPECT_TRUE(consistent.load(std::memory_order_relaxed));
 }
+TYPED_TEST(Integration, DirectAndPreparedNullAssignmentsClearWholeStoredWord) {
+    using S = TypeParam;
+    using Holder = NullHolder<S>;
+    S owner;
+    auto tx = owner.begin();
+    const auto target = S::template fixed_ref<Record>::create(tx).ref;
+    const auto holder = S::template ref<Holder>::create(tx, [&](auto& object) { object.target.store(tx, target); }).ref;
+    const auto before = owner.publish(std::move(tx));
+    auto writer = owner.begin();
+    auto writable = holder.write(writer);
+    for (unsigned iteration = 0; iteration < 64; ++iteration) {
+        writable.slot(&Holder::target).store(target);
+        if (iteration % 2 == 0) {
+            writable.with_object([&](auto& object) { object.target.clear(writer); });
+        } else {
+            auto clear = writable.slot(&Holder::target).prepare(S::template fixed_ref<Record>::null());
+            std::move(clear).install();
+        }
+        const auto& field = holder.read(writer).target;
+        const auto* bytes = reinterpret_cast<const std::byte*>(&field);
+        static_assert(sizeof(field) == 8);
+        for (std::size_t offset = 0; offset < sizeof(field); ++offset) { ASSERT_EQ(bytes[offset], std::byte{}); }
+        EXPECT_TRUE(field.load(writer).is_null());
+    }
+    const auto after = owner.publish(std::move(writer));
+    EXPECT_TRUE(holder.read(after).target.load(after).is_null());
+    EXPECT_EQ(holder.read(before).target.load(before), target);
+}
+
 }
 
 namespace gyldan::store::testing {
