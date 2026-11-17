@@ -1,7 +1,10 @@
 # gyldan-object-table: requirements
 
-Status: 16 November 2026. Requirements, with proposed interfaces. A signature
-marked *proposed* is a starting point, not a decision.
+Status: 17 November 2026. The first header-only adapter and reusable tests are
+implemented. [API.md](API.md) selects the current bindings, superseding the
+historical proposed spellings below. [VALIDATION.md](VALIDATION.md) records
+executed checks and the remaining generations/engine integration boundary.
+Requirement semantics are unchanged.
 
 ## Purpose
 

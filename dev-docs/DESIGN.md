@@ -1,8 +1,11 @@
 # gyldan-object-table design
 
-Status: 16 November 2026. Implementation design; no implementation or runtime
-verification is claimed. [REQUIREMENTS.md](REQUIREMENTS.md) is authoritative.
-API names introduced here are proposals, subordinate to the provider contracts
+Status: 17 November 2026. The first header-only adapter is implemented.
+[API.md](API.md) selects exact bindings and layout, superseding older proposals
+below; [VALIDATION.md](VALIDATION.md) records executed tests and integration
+limits. [PROBE_COMPARISON.md](PROBE_COMPARISON.md) records what was preserved.
+[REQUIREMENTS.md](REQUIREMENTS.md) remains authoritative. Historical API sketches
+remain subordinate to the selected API and the provider contracts
 in [gyldan-store](../../gyldan-store/dev-docs/DESIGN.md) and
 [gyldan-radix-map](../../gyldan-radix-map/dev-docs/DESIGN.md).
 
@@ -349,7 +352,7 @@ segment rollover reservations are not attributed to a small object's payload.
 
 For the proposed 64-bit IDs and standard 64-way map, the height-11 bound is
 `E(T) + 10 * B + L`; at height 2 it is `E(T) + B + L`. With an eight-byte payload
-and the proposed 24-byte envelope header, `E(T)` is 32 bytes when no stricter
+and the selected 32-byte numeric header plus eight-byte encoded-self field, `E(T)` is 48 bytes when no stricter
 alignment is required. `B` and `L` include every required radix field, including
 level, entry size and creation-transaction metadata; their values come from the
 radix layout descriptor. Compile-time layout checks and operation counters must
@@ -465,11 +468,13 @@ heap-store tests alone do not establish those properties.
 Shared reasons for traversal/copy accounting and deferring private caches are
 in [cost and verification](../../dev-docs/DESIGN_RATIONALE.md#cost-and-verification).
 
-Remaining implementation handshakes are the exact store/radix access and value
-protocol spelling, actual canonical radix node sizes for TABLE-42, and the
-proposed mapping of ID exhaustion to the existing store `no_room` refusal.
-Store and radix owners confirm these through the small composition fixture and
-layout/fault tests; none authorizes changes to their requirements or source.
+The first-build bindings are selected in API.md: store write leases and
+ObjectLayout, central held-value codecs, radix Batch preparation, canonical
+544-byte branches and 552-byte eight-byte-location leaves, and ID exhaustion
+reported through store AllocationRefused(no_room). A normal eight-byte payload
+uses a 48-byte envelope. Cost and fault tests validate composition; no provider
+contract extension is introduced. Real segment rollover/publication and engine
+root-bundle integration remain consumer acceptance work.
 
 The ID-only origin-diagnostic limit is intrinsic to TABLE-3 and TABLE-31: equal
 IDs in independent stores contain no origin bits. Tests validate the provenance
