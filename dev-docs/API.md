@@ -62,14 +62,14 @@ Custom construction/cloning supports non-default-constructible payloads and
 noncopyable stored reference fields. Payload restrictions remain `StoreObject`;
 no virtual object or runtime reference becomes admissible in persistent memory.
 
-Fixed wrappers retain a base fixed reference, a runtime pointer to its
-immutable encoded-self field, and creation-epoch provenance when known. None
-of this runtime metadata is persisted. An abandoned fixed handle stays invalid
-if the base later reuses its allocation identity. Prepared stored
-assignment clones between real provider-backed stored fields through
-`LayoutAccess::clone_field`; it does not decode or manufacture the provider's
-private reference word. A null uses the provider's all-zero stored null.
-Assignment validates the holder and admits the target before no-fail installation.
+Fixed wrappers retain a base fixed reference and creation-epoch provenance
+when known. An abandoned fixed handle stays invalid if the base later reuses
+its allocation identity. Assignment validates the holder, then resolves the
+target and its immutable encoded-self field in the destination view.
+Prepared assignment clones the provider's encoded field into the token
+through `LayoutAccess::clone_field`. Installation copies that encoding to the
+holder without resolving the target again. A null uses the provider's
+all-zero stored null.
 
 The same runtime copied reference intentionally resolves differently in
 different supplied views. Equal IDs in independent stores carry no origin bits;

@@ -58,7 +58,6 @@ template <class T, class S> class CopiedRef {
 
 template <class T, class S> class FixedRef {
     typename S::base_store::template fixed_ref<std::byte> location_{};
-    const typename S::base_store::template stored_fixed_ref<std::byte> *encoded_ = nullptr;
     typename S::fixed_origin origin_;
     template <class, class> friend class FixedRef;
     template <class, class, bool> friend class StoredRef;
@@ -84,7 +83,6 @@ template <class T, class S> class FixedRef {
     template <class U> FixedRef<U, S> as() const noexcept {
         FixedRef<U, S> result;
         result.location_ = location_;
-        result.encoded_ = encoded_;
         result.origin_ = origin_;
         return result;
     }
@@ -143,17 +141,27 @@ template <class T, class S, bool Copied> class StoredRef {
         store::LayoutAccess::clone_field(field_, source.field_);
     }
 
-    void install(const Runtime &value) noexcept {
-        if constexpr (Copied) {
-            field_ = value.is_null() ? std::uint64_t{0} : base::NumberAccess::raw(value.id());
+    void install(const Runtime &value) noexcept
+        requires Copied
+    {
+        field_ = value.is_null() ? std::uint64_t{0} : base::NumberAccess::raw(value.id());
+    }
+
+    void install(const Field *source) noexcept
+        requires(!Copied)
+    {
+        if (source == nullptr) {
+            Field null{};
+            store::LayoutAccess::clone_field(field_, null);
         } else {
-            if (value.is_null()) {
-                Field null{};
-                store::LayoutAccess::clone_field(field_, null);
-            } else {
-                store::LayoutAccess::clone_field(field_, *value.encoded_);
-            }
+            store::LayoutAccess::clone_field(field_, *source);
         }
+    }
+
+    void capture_assignment(const typename S::lease_context &context, const Runtime &value)
+        requires(!Copied)
+    {
+        install(context.fixed_assignment(value));
     }
 
   public:
@@ -179,8 +187,12 @@ template <class T, class S, bool Copied> class StoredRef {
 
     void store(typename S::transaction &tx, Runtime value) {
         tx.owner().validate_holder(tx, this, base::ByteCount::of<StoredRef>(), true);
-        tx.owner().validate_target(tx, value);
-        install(value);
+        if constexpr (Copied) {
+            tx.owner().validate_target(tx, value);
+            install(value);
+        } else {
+            install(tx.owner().fixed_assignment(tx, value));
+        }
     }
 
     void clear(typename S::transaction &tx) {
@@ -236,6 +248,42 @@ struct ValueBinding<object_table::FixedRef<T, Owner>, S> {
 
     template <class View> static read read_value(const View &view, const held &value) {
         return value.load(view);
+    }
+};
+
+// A prepared fixed assignment owns the encoding copied from the current
+// provider view. Installation only copies it to the destination field.
+template <class T, class S> class PreparedWrite<S, object_table::StoredRef<T, S, false>> {
+    using Field = object_table::StoredRef<T, S, false>;
+    using Value = typename Field::value_type;
+    friend class FieldSlot<S, Field>;
+    typename S::lease_context context_;
+    Field *field_;
+    Field encoded_{};
+
+    PreparedWrite(typename S::lease_context context, Field *field, const Value &value)
+        : context_(std::move(context)), field_(field) {
+        encoded_.capture_assignment(context_, value);
+    }
+
+  public:
+    PreparedWrite(const PreparedWrite &) = delete;
+    PreparedWrite &operator=(const PreparedWrite &) = delete;
+
+    PreparedWrite(PreparedWrite &&source) noexcept
+        : context_(std::move(source.context_)), field_(std::exchange(source.field_, nullptr)) {
+        encoded_.clone_word(source.encoded_);
+    }
+
+    PreparedWrite &operator=(PreparedWrite &&) = delete;
+
+    void install() && noexcept {
+        if (field_ == nullptr) {
+            std::terminate();
+        }
+        field_->clone_word(encoded_);
+        context_.assigned(field_);
+        field_ = nullptr;
     }
 };
 } // namespace gyldan::store

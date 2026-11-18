@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include <gyldan/generations/generations.h>
 #include <gyldan/object_table/testing/model.h>
@@ -117,6 +119,136 @@ template <class S> struct NullHolder {
     static constexpr auto store_type = s::ObjectType::named("nullhold");
     typename S::template stored_fixed_ref<Record> target;
 };
+
+// A single published segment moves when the originating view is released.
+// New allocations are in the next segment and still use the heap provider.
+class RemappingSpace : public g::HeapSegments {
+    static constexpr auto segment_bytes = b::NumberAccess::raw(g::SegmentSize::smallest().bytes());
+    static constexpr auto page_alignment = b::NumberAccess::raw(b::Alignment::bytes(4096));
+
+    struct Mapping {
+        context *owner;
+        g::SegmentNumber segment;
+        std::byte *original;
+        std::byte *relocated;
+    };
+
+    struct alignas(page_alignment) RelocatedBytes {
+        std::array<std::byte, segment_bytes> bytes;
+    };
+
+    static inline thread_local Mapping *mapping_ = nullptr;
+
+    explicit RemappingSpace(HeapSegments space) : HeapSegments(std::move(space)) {}
+
+  public:
+    using HeapSegments::view;
+
+    static RemappingSpace database(g::SegmentSize size) {
+        return RemappingSpace(HeapSegments::database(size));
+    }
+
+    class Remap {
+        std::unique_ptr<RelocatedBytes> storage_ = std::make_unique<RelocatedBytes>();
+        Mapping mapping_;
+
+      public:
+        Remap(RemappingSpace &space, g::SegmentNumber segment)
+            : mapping_{space.context_handle(), segment, space.view(segment).base(),
+                       storage_->bytes.data()} {
+            std::memcpy(mapping_.relocated, mapping_.original, segment_bytes);
+            RemappingSpace::mapping_ = &mapping_;
+        }
+
+        ~Remap() {
+            RemappingSpace::mapping_ = nullptr;
+        }
+    };
+
+    static g::SegmentView view(context *owner, g::SegmentNumber segment) {
+        if (mapping_ && mapping_->owner == owner && mapping_->segment == segment) {
+            constexpr auto size = g::SegmentSize::smallest();
+            return g::SegmentView::whole(mapping_->relocated, size)
+                .metadata(segment, g::Tier::of(0), size);
+        }
+        return HeapSegments::view(owner, segment);
+    }
+
+    static std::optional<Located> locate(const void *address) noexcept {
+        if (mapping_) {
+            const auto raw = reinterpret_cast<std::uintptr_t>(address);
+            const auto start = reinterpret_cast<std::uintptr_t>(mapping_->relocated);
+            if (raw >= start && raw - start < segment_bytes) {
+                return Located{mapping_->owner, mapping_->segment, b::ByteOffset::at(raw - start)};
+            }
+        }
+        auto original = HeapSegments::locate(address);
+        if (original && mapping_ && original->space == mapping_->owner &&
+            original->segment == mapping_->segment) {
+            return std::nullopt;
+        }
+        return original;
+    }
+
+    static auto allocation_at(context *owner, g::SegmentNumber segment, b::ByteOffset offset) {
+        auto *metadata = HeapSegments::allocation_at(owner, segment, offset);
+        if (metadata && mapping_ && mapping_->owner == owner && mapping_->segment == segment) {
+            const auto delta = reinterpret_cast<std::byte *>(metadata) - mapping_->original;
+            metadata =
+                std::launder(reinterpret_cast<decltype(metadata)>(mapping_->relocated + delta));
+        }
+        return metadata;
+    }
+};
+
+TEST(FixedReferences, AssignmentResolvesTypedAndRawTargetsInRemappedView) {
+    using Base = g::GenerationStore<RemappingSpace, g::HeapLock, s::Checking::checked>;
+    using S = o::TableStore<Base>;
+    using Fixed = S::fixed_ref<Record>;
+    using Bytes = S::fixed_ref<std::byte>;
+
+    struct Holder {
+        S::stored_fixed_ref<Record> typed;
+        S::stored_fixed_ref<std::byte> bytes;
+    };
+
+    Base base(g::SegmentSize::smallest());
+    S table(base);
+    auto initial = base.begin();
+    S::transaction capture(table, initial);
+    const auto segment = initial.mark().segment();
+    const auto typed =
+        Fixed::create(capture, [](Record &record) { record.value = std::uint64_t{7}; }).ref;
+    const auto bytes = Bytes::allocate(capture, b::ByteCount::bytes(1), b::Alignment::word()).ref;
+    bytes.write_bytes(capture).with_bytes([](auto data) { data.front() = std::byte{42}; });
+    const auto *old_typed = typed.read(capture);
+    const auto *old_bytes = bytes.read_bytes(capture).data();
+    rollover(initial);
+    const auto state = capture.state();
+    table.complete(capture, base.publish(std::move(initial)), state);
+
+    const RemappingSpace::Remap remap(base.space(), segment);
+    auto next = base.begin();
+    S::transaction writer(table, next, state);
+    ASSERT_NE(typed.read(writer), old_typed);
+    ASSERT_NE(bytes.read_bytes(writer).data(), old_bytes);
+    auto made = S::fixed_ref<Holder>::create(writer, [&](Holder &holder) {
+        holder.typed.store(writer, typed);
+        holder.bytes.store(writer, bytes);
+    });
+    const auto expect_targets = [&](const Holder &holder) {
+        EXPECT_EQ(holder.typed.read(writer)->value.value(), 7U);
+        EXPECT_EQ(holder.bytes.load(writer).read_bytes(writer).front(), std::byte{42});
+    };
+    expect_targets(*made.ref.read(writer));
+
+    auto other = S::fixed_ref<Holder>::create(writer);
+    auto prepared_typed = other.object.slot(&Holder::typed).prepare(typed);
+    auto prepared_bytes = other.object.slot(&Holder::bytes).prepare(bytes);
+    std::move(prepared_typed).install();
+    std::move(prepared_bytes).install();
+    expect_targets(*other.ref.read(writer));
+}
 
 template <class S> class Integration : public ::testing::Test {};
 

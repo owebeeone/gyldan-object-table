@@ -16,6 +16,7 @@ template <store::AllocationStore Base, store::Checking Check = store::Checking::
 class TableStore {
     using Self = TableStore;
     using Bytes = typename Base::template fixed_ref<std::byte>;
+    using Encoded = typename Base::template stored_fixed_ref<std::byte>;
     using MapType = radix_map::RadixMap<Base, Id, Bytes>;
     using Header = detail::Header;
     template <class T> using Envelope = detail::Envelope<T, Self>;
@@ -231,6 +232,10 @@ class TableStore {
             owner_->validate_value(epoch_, value);
         }
 
+        template <class T> const Encoded *fixed_assignment(const fixed_ref<T> &value) const {
+            return owner_->fixed_assignment(epoch_, value);
+        }
+
         void assigned(const void *) const noexcept {}
     };
 
@@ -326,8 +331,8 @@ class TableStore {
         std::memcpy(&result, bytes.data(), sizeof(Header));
         const auto offset = result.offset.value();
         const auto size = result.size.value();
-        if (offset < sizeof(Header) + sizeof(typename Base::template stored_fixed_ref<std::byte>) ||
-            size == 0 || offset > bytes.size() || size > bytes.size() - offset) {
+        if (offset < sizeof(Header) + sizeof(Encoded) || size == 0 || offset > bytes.size() ||
+            size > bytes.size() - offset) {
             throw base::Damaged(base::Damage::invalid_value);
         }
         if constexpr (Check == store::Checking::checked) {
@@ -353,8 +358,11 @@ class TableStore {
     }
 
     template <class T, class View> const T *payload(const Bytes &location, const View &view) const {
+        return payload<T>(open_envelope(location, view));
+    }
+
+    template <class T> static const T *payload(const Opened &opened) {
         static_assert(base::StoreObject<T>);
-        const auto opened = open_envelope(location, view);
         const auto h = opened.metadata;
         if constexpr (Check == store::Checking::checked) {
             if (h.type.value() != base::NumberAccess::raw(detail::type_of<T>())) {
@@ -534,7 +542,6 @@ class TableStore {
         fixed_ref<T> reference;
         reference.location_ = access->location;
         reference.origin_ = tx.epoch_;
-        reference.encoded_ = &made.ref.read(tx.base())->encoded_self;
         return {std::move(reference), lease(tx, &made.ref.read(tx.base())->object, access)};
     }
 
@@ -588,7 +595,7 @@ class TableStore {
 
         struct Prefix {
             Header header;
-            typename Base::template stored_fixed_ref<std::byte> self;
+            Encoded self;
         };
 
         const auto offset = (sizeof(Prefix) + alignment_value - 1) & ~(alignment_value - 1);
@@ -611,7 +618,6 @@ class TableStore {
                 prefix->self.store(tx.base(), made.ref);
                 reference.location_ = made.ref;
                 reference.origin_ = tx.epoch_;
-                reference.encoded_ = &prefix->self;
                 access = record(tx, bytes.data() + offset, static_cast<std::size_t>(count));
                 access->location = made.ref;
             });
@@ -645,26 +651,31 @@ class TableStore {
   private:
     template <class, class, bool> friend class StoredRef;
 
+    template <class View>
+    static const Encoded &encoded_self(const Bytes &location, const Opened &opened,
+                                       const View &view) {
+        const auto *address = opened.bytes.data() + sizeof(Header);
+        if (reinterpret_cast<std::uintptr_t>(address) % alignof(Encoded) != 0) {
+            throw base::Damaged(base::Damage::invalid_value);
+        }
+        const auto &encoded = *std::launder(reinterpret_cast<const Encoded *>(address));
+        if constexpr (Check == store::Checking::checked) {
+            if (encoded.load(view.base()) != location) {
+                throw base::Damaged(base::Damage::inconsistent);
+            }
+        }
+        return encoded;
+    }
+
     template <class T, class View> fixed_ref<T> bind_fixed(Bytes location, const View &view) const {
         fixed_ref<T> result;
         result.location_ = std::move(location);
         if (!result.is_null()) {
-            static_cast<void>(header(result.location_, view));
-            const auto bytes = result.location_.read_bytes(view.base());
-            using Encoded = typename Base::template stored_fixed_ref<std::byte>;
-            const auto *address = bytes.data() + sizeof(Header);
-            if (reinterpret_cast<std::uintptr_t>(address) % alignof(Encoded) != 0) {
-                throw base::Damaged(base::Damage::invalid_value);
-            }
-            result.encoded_ = std::launder(reinterpret_cast<const Encoded *>(address));
+            const auto opened = open_envelope(result.location_, view);
+            static_cast<void>(encoded_self(result.location_, opened, view));
             if (auto *access = addresses_.containing(
-                    bytes.data() + header(result.location_, view).offset.value(), 0)) {
+                    opened.bytes.data() + opened.metadata.offset.value(), 0)) {
                 result.origin_ = access->epoch;
-            }
-            if constexpr (Check == store::Checking::checked) {
-                if (result.encoded_->load(view.base()) != result.location_) {
-                    throw base::Damaged(base::Damage::inconsistent);
-                }
             }
         }
         return result;
@@ -777,20 +788,28 @@ class TableStore {
 
     template <class T>
     void validate_value(const std::shared_ptr<Epoch> &epoch, const fixed_ref<T> &value) const {
-        if (!value.is_null()) {
-            check_origin(value);
-            if constexpr (Check == store::Checking::checked) {
-                if (value.encoded_ == nullptr ||
-                    value.encoded_->load(*epoch->base) != value.location_) {
-                    throw base::Damaged(base::Damage::inconsistent);
-                }
-            }
-            if constexpr (std::same_as<T, std::byte>) {
-                static_cast<void>(header(value.location_, AssignmentView{this, epoch.get()}));
-            } else {
-                static_cast<void>(payload<T>(value.location_, AssignmentView{this, epoch.get()}));
-            }
+        static_cast<void>(fixed_assignment(epoch, value));
+    }
+
+    template <class T>
+    const Encoded *fixed_assignment(const std::shared_ptr<Epoch> &epoch,
+                                    const fixed_ref<T> &value) const {
+        if (value.is_null()) {
+            return nullptr;
         }
+        check_origin(value);
+        const auto view = AssignmentView{this, epoch.get()};
+        const auto opened = open_envelope(value.location_, view);
+        if constexpr (!std::same_as<T, std::byte>) {
+            static_cast<void>(payload<T>(opened));
+        }
+        return &encoded_self(value.location_, opened, view);
+    }
+
+    template <class T>
+    const Encoded *fixed_assignment(transaction &tx, const fixed_ref<T> &value) const {
+        view_check(tx);
+        return fixed_assignment(tx.epoch_, value);
     }
 
   public:
