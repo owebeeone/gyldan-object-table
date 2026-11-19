@@ -119,9 +119,10 @@ journal retry abandons a failed apply instead of publishing a different layout.
 
 Repeated writes to this transaction's own copy allocate nothing and never set
 the table entry again. Removal leaves old roots and allocations untouched.
-There is no location cache: every copied read walks the selected radix root.
+There is no ID-to-location cache: every copied read walks the selected radix root.
 At most eleven radix node reads plus one bounded envelope read resolve a 64-bit
-ID. A successful read allocates no memory, formats no text and takes no lock.
+ID. A successful read allocates no memory, formats no text and performs no
+blocking synchronization.
 
 Checked diagnostics use a separate append-only address-digit index, not a
 database-sized container search. It records write ownership, epoch, and known
@@ -131,6 +132,17 @@ does not populate a first-read cache: absent local holder provenance is checked
 by the base where available, under the caller's valid-read lifetime precondition.
 Writer access always registers its current allocations before returning a lease.
 No diagnostic registry or root cache controls copied-object visibility.
+
+Each live table transaction has a bounded, process-local diagnostic cache of
+64 exact addresses, about one KiB. It memoizes only the address index's
+predecessor result, including misses. Every lookup still checks the requested
+extent; epoch, lifetime, owner, generation, selected root and provider checks
+remain active. Index mutations invalidate the whole cache, including allocation
+replacement or address reuse. Removal and transaction completion, abandonment
+and destruction request a whole-cache reset; moved transactions start empty.
+Concurrent cache users take a nonblocking claim and fall back to the original
+atomic index on contention. Published views use the uncached index. Neither
+the cache nor its entries are persisted or retained with historical epochs.
 
 With height h, branch body B and leaf body L, first write allocates at most
 `E(T) + (h - 1) * B + L` persistent object/node bytes. For standard width64,

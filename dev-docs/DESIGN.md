@@ -34,8 +34,8 @@ The implementation agent owns this member's headers, tests and build/package
 integration. Provider changes require coordination with their owners; this
 design does not authorize edits outside the member. It does not own allocation,
 segment layout, publication, locks, reclamation, database identity, or the data
-structures that consume copying references. A process-private location cache is
-deferred under TABLE-41. All first-build reads walk the table.
+structures that consume copying references. An ID-to-location cache is
+deferred under TABLE-41. All copied-object reads walk the selected table root.
 
 ## Dependency contracts and composition
 
@@ -336,7 +336,25 @@ Table lookup takes at most one radix-node access per configured key digit, then
 one envelope access. With 64-bit IDs and 64 entries per radix node, the maximum
 height is `ceil(64 / 6) = 11`, independent of the current object count. This is
 bounded digit indexing, not a search through a database-sized container. There
-is no process-private location cache in the first build.
+is no process-private ID-to-location cache.
+
+The separate diagnostic address index has a transaction-owned 64-entry cache.
+Its exact-address keys memoize predecessor results only; partially overlapping
+replacement allocations make arbitrary range hits unsafe. Extent checks run
+again on every hit, and all subsequent ownership, lifetime, generation, root
+and provider checks are unchanged. A monotonic index revision invalidates the
+entire cache on insertion or replacement; an insertion in progress bypasses
+the cache. Revision exhaustion permanently bypasses caching. Removal,
+completion, abandonment and destruction request a reset, while moving a
+transaction starts an empty cache. Writer replay creates a new transaction.
+The cache does not cache mapping admission or a provider's validity decisions.
+
+Ordinary cache fields are protected by a nonblocking atomic claim; concurrent
+readers that cannot claim them traverse the original atomic index. No reader
+waits for a cache owner. Published views remain uncached. Storage is bounded
+to about one KiB per active table transaction, with no heap allocation, global
+cache, thread-local lifetime or retained historical-epoch storage. Persisted
+formats, historical roots, publication and durability protocols are unchanged.
 
 Let `h` be the current radix height, `B` its branch allocation size, `L` its leaf
 allocation size and `E(T)` the aligned envelope size for payload `T`. A first

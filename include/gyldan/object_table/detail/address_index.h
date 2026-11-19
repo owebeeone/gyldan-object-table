@@ -21,6 +21,26 @@ template <class Value> class AddressIndex {
 
     Node root_;
     std::vector<std::unique_ptr<Node>> nodes_;
+    std::atomic<std::uint64_t> revision_{2};
+
+    struct Mutation {
+        std::atomic<std::uint64_t> &revision;
+        std::uint64_t next;
+
+        explicit Mutation(std::atomic<std::uint64_t> &value) noexcept
+            : revision(value), next(value.load(std::memory_order_relaxed)) {
+            // One writer builds the index. Zero permanently disables caching
+            // rather than allowing a wrapped revision to revive an old entry.
+            next = next != 0 && next <= std::numeric_limits<std::uint64_t>::max() - 2
+                       ? next + 2
+                       : 0;
+            revision.store(next == 0 ? 0 : next - 1, std::memory_order_release);
+        }
+
+        ~Mutation() {
+            revision.store(next, std::memory_order_release);
+        }
+    };
 
     static void refresh(Node *node, unsigned level) noexcept {
         Value *maximum = nullptr;
@@ -98,7 +118,36 @@ template <class Value> class AddressIndex {
     }
 
   public:
+    // A bounded cache belongs to one live transaction and this live index.
+    // It remembers only floor results, never validation or object visibility.
+    // Exact addresses are essential: a smaller allocation can overlap part of
+    // a larger record, so a cached owning range cannot answer another address.
+    class Cache {
+        friend class AddressIndex;
+        struct Entry {
+            std::uintptr_t address{};
+            Value *value{};
+        };
+
+        const AddressIndex *index_;
+        std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
+        std::atomic<bool> clear_requested_{true};
+        std::uint64_t revision_{};
+        std::uint64_t occupied_{};
+        std::array<Entry, 64> entries_{};
+
+      public:
+        explicit Cache(const AddressIndex &index) noexcept : index_(&index) {}
+        Cache(const Cache &) = delete;
+        Cache &operator=(const Cache &) = delete;
+
+        void clear() noexcept {
+            clear_requested_.store(true, std::memory_order_release);
+        }
+    };
+
     void insert(std::uintptr_t address, Value *value) {
+        Mutation mutation(revision_);
         auto *node = &root_;
         std::array<Node *, levels + 1> path{};
         path[0] = node;
@@ -132,6 +181,55 @@ template <class Value> class AddressIndex {
     Value *containing(const void *pointer, std::size_t extent) const noexcept {
         const auto address = reinterpret_cast<std::uintptr_t>(pointer);
         auto *value = floor(const_cast<Node *>(&root_), address, 0);
+        return bounded(value, address, extent);
+    }
+
+    Value *containing(const void *pointer, std::size_t extent, Cache &cache) const noexcept {
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        // Contended readers use the original index instead of waiting. Only
+        // the successful claimant reads or writes the cache's ordinary fields.
+        if (cache.index_ != this || cache.busy_.test_and_set(std::memory_order_acquire)) {
+            return containing(pointer, extent);
+        }
+        struct Release {
+            std::atomic_flag &busy;
+            ~Release() {
+                busy.clear(std::memory_order_release);
+            }
+        } release{cache.busy_};
+        const auto revision = revision_.load(std::memory_order_acquire);
+        if (revision == 0 || (revision & 1U) != 0) {
+            cache.clear();
+            return containing(pointer, extent);
+        }
+        if ((cache.clear_requested_.load(std::memory_order_acquire) &&
+             cache.clear_requested_.exchange(false, std::memory_order_acq_rel)) ||
+            cache.revision_ != revision) {
+            cache.occupied_ = 0;
+            cache.revision_ = revision;
+        }
+        const auto slot = static_cast<std::size_t>(((address >> 3) ^ (address >> 17)) & 63U);
+        const auto mask = std::uint64_t{1} << slot;
+        auto &entry = cache.entries_[slot];
+        if ((cache.occupied_ & mask) != 0 && entry.address == address) {
+            if (revision_.load(std::memory_order_acquire) == revision) {
+                return bounded(entry.value, address, extent);
+            }
+            cache.clear();
+            return containing(pointer, extent);
+        }
+        auto *value = floor(const_cast<Node *>(&root_), address, 0);
+        if (revision_.load(std::memory_order_acquire) == revision) {
+            entry = {address, value};
+            cache.occupied_ |= mask;
+        } else {
+            cache.clear();
+        }
+        return bounded(value, address, extent);
+    }
+
+  private:
+    static Value *bounded(Value *value, std::uintptr_t address, std::size_t extent) noexcept {
         if (value == nullptr || address < value->first || address - value->first > value->size ||
             extent > value->size - (address - value->first)) {
             return nullptr;

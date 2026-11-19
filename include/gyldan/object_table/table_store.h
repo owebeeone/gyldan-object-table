@@ -113,6 +113,7 @@ class TableStore {
         std::unique_ptr<typename Base::transaction> owned_;
         std::shared_ptr<Epoch> epoch_;
         TableState state_;
+        mutable typename detail::AddressIndex<Access>::Cache resolution_;
 
         void open() const {
             if (!epoch_ || epoch_->life.load(std::memory_order_acquire) != Life::open) {
@@ -129,7 +130,8 @@ class TableStore {
         using store_type = Self;
 
         transaction(Self &owner, typename Base::transaction &base, TableState state = {})
-            : owner_(&owner), epoch_(std::make_shared<Epoch>(base)), state_(state) {
+            : owner_(&owner), epoch_(std::make_shared<Epoch>(base)), state_(state),
+              resolution_(owner.addresses_) {
             if (&base.owner() != owner.base_) {
                 throw store::InvalidTransaction(store::TransactionFault::wrong_store);
             }
@@ -148,7 +150,7 @@ class TableStore {
 
         transaction(transaction &&from) noexcept
             : owner_(from.owner_), owned_(std::move(from.owned_)), epoch_(std::move(from.epoch_)),
-              state_(std::move(from.state_)) {
+              state_(std::move(from.state_)), resolution_(owner_->addresses_) {
             if (epoch_) {
                 epoch_->root = &state_.root;
             }
@@ -157,6 +159,7 @@ class TableStore {
         transaction &operator=(transaction &&) = delete;
 
         ~transaction() {
+            resolution_.clear();
             if (epoch_) {
                 auto expected = Life::open;
                 epoch_->life.compare_exchange_strong(expected, Life::abandoned,
@@ -262,11 +265,13 @@ class TableStore {
             throw store::InvalidTransaction(store::TransactionFault::wrong_store);
         }
         tx.epoch_->life.store(Life::published, std::memory_order_release);
+        tx.resolution_.clear();
         return hold(std::move(base), saved);
     }
 
     void discarded(transaction &tx) noexcept {
         tx.epoch_->life.store(Life::abandoned, std::memory_order_release);
+        tx.resolution_.clear();
     }
 
     byte_count largest_object() const noexcept {
@@ -277,6 +282,15 @@ class TableStore {
     }
 
   private:
+    template <class View>
+    Access *containing(const void *field, std::size_t extent, const View &view) const noexcept {
+        if constexpr (std::same_as<View, transaction>) {
+            return addresses_.containing(field, extent, view.resolution_);
+        } else {
+            return addresses_.containing(field, extent);
+        }
+    }
+
     template <class View> void view_check(const View &view) const {
         if (&view.owner() != this) {
             throw store::InvalidReference(store::ReferenceFault::wrong_transaction);
@@ -343,7 +357,7 @@ class TableStore {
                 throw store::InvalidReference(store::ReferenceFault::no_object);
             }
             const auto *payload = bytes.data() + offset;
-            if (auto *access = addresses_.containing(payload, static_cast<std::size_t>(size))) {
+            if (auto *access = containing(payload, static_cast<std::size_t>(size), view)) {
                 if (!access->valid.load(std::memory_order_acquire) ||
                     access->epoch->life.load(std::memory_order_acquire) == Life::abandoned) {
                     throw store::InvalidReference(store::ReferenceFault::no_object);
@@ -476,7 +490,7 @@ class TableStore {
     template <class T> store::WriteLease<T, Self> write(ref<T> reference, transaction &tx) {
         auto location = locate(reference, tx);
         const auto *current = payload<T>(location, tx);
-        auto *access = addresses_.containing(current, sizeof(T));
+        auto *access = containing(current, sizeof(T), tx);
         if (header(location, tx).created.value() == base::NumberAccess::raw(tx.number())) {
             if (access == nullptr) {
                 throw store::InvalidReference(store::ReferenceFault::holder_not_own);
@@ -523,9 +537,10 @@ class TableStore {
         }
         const auto h = header(*location, tx);
         const auto bytes = location->read_bytes(tx.base());
-        auto *access = addresses_.containing(bytes.data() + h.offset.value(), 0);
+        auto *access = containing(bytes.data() + h.offset.value(), 0, tx);
         const auto result = Map::remove(tx.base(), tx.state_.root, reference.id());
         tx.state_.root = result.root;
+        tx.resolution_.clear();
         // Published access metadata remains valid for its old views. Only an
         // outstanding writer lease to this transaction's own copy is revoked.
         if (access != nullptr) {
@@ -572,7 +587,7 @@ class TableStore {
             base::NumberAccess::raw(tx.number())) {
             throw store::InvalidReference(store::ReferenceFault::holder_not_own);
         }
-        auto *access = addresses_.containing(pointer, sizeof(T));
+        auto *access = containing(pointer, sizeof(T), tx);
         if (access == nullptr) {
             throw store::InvalidReference(store::ReferenceFault::holder_not_own);
         }
@@ -673,8 +688,8 @@ class TableStore {
         if (!result.is_null()) {
             const auto opened = open_envelope(result.location_, view);
             static_cast<void>(encoded_self(result.location_, opened, view));
-            if (auto *access = addresses_.containing(
-                    opened.bytes.data() + opened.metadata.offset.value(), 0)) {
+            if (auto *access = containing(
+                    opened.bytes.data() + opened.metadata.offset.value(), 0, view)) {
                 result.origin_ = access->epoch;
             }
         }
@@ -688,7 +703,7 @@ class TableStore {
         }
         const auto bytes = read_bytes(reference, tx);
         const auto h = header(reference.location_, tx);
-        auto *access = addresses_.containing(bytes.data(), bytes.size());
+        auto *access = containing(bytes.data(), bytes.size(), tx);
         if (h.created.value() != base::NumberAccess::raw(tx.number()) || access == nullptr) {
             throw store::InvalidReference(store::ReferenceFault::holder_not_own);
         }
@@ -702,8 +717,8 @@ class TableStore {
                          bool writing) const {
         view_check(view);
         if constexpr (Check == store::Checking::checked) {
-            auto *access = addresses_.containing(
-                field, static_cast<std::size_t>(base::NumberAccess::raw(extent)));
+            auto *access = containing(
+                field, static_cast<std::size_t>(base::NumberAccess::raw(extent)), view);
             if (access == nullptr) {
                 // A fresh adapter may read an already-published owner's state.
                 // No arbitrary first-read cache is built. The caller must have

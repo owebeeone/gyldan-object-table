@@ -612,6 +612,7 @@ TEST(AddressReuse, RandomReplacementMatchesIndependentOrderedModel) {
     alignas(4096) std::array<std::byte, 65536> memory{};
     const auto start = reinterpret_cast<std::uintptr_t>(memory.data());
     ot::detail::AddressIndex<IndexRecord> index;
+    ot::detail::AddressIndex<IndexRecord>::Cache cache(index);
     std::deque<IndexRecord> records;
     std::map<std::uintptr_t, IndexRecord *> model;
     std::mt19937_64 random(70031);
@@ -638,6 +639,10 @@ TEST(AddressReuse, RandomReplacementMatchesIndependentOrderedModel) {
             }
             ASSERT_EQ(index.containing(memory.data() + where, bytes), expected)
                 << operation << ':' << query;
+            ASSERT_EQ(index.containing(memory.data() + where, bytes, cache), expected)
+                << operation << ':' << query;
+            ASSERT_EQ(index.containing(memory.data() + where, bytes, cache), expected)
+                << operation << ':' << query << " cached";
         }
     }
 }
@@ -649,10 +654,13 @@ TEST(AddressReuse, FailedPreparationPreservesAllOldLookups) {
     unsigned failures = 0;
     for (unsigned ordinal = 1; ordinal <= 64; ++ordinal) {
         ot::detail::AddressIndex<IndexRecord> index;
+        ot::detail::AddressIndex<IndexRecord>::Cache cache(index);
         IndexRecord old{start + 4096, 64}, survivor{start + 12000, 64};
         IndexRecord replacement{start + 128, 8192};
         index.insert(old.first, &old);
         index.insert(survivor.first, &survivor);
+        EXPECT_EQ(index.containing(memory.data() + 4104, 8, cache), &old);
+        EXPECT_EQ(index.containing(memory.data() + 136, 8, cache), nullptr);
         bool failed = false;
         begin_allocation_probe(gs::CreationOrdinal::of(ordinal));
         try {
@@ -665,8 +673,11 @@ TEST(AddressReuse, FailedPreparationPreservesAllOldLookups) {
             ++failures;
             EXPECT_EQ(index.containing(memory.data() + 4104, 8), &old);
             EXPECT_EQ(index.containing(memory.data() + 136, 8), nullptr);
+            EXPECT_EQ(index.containing(memory.data() + 4104, 8, cache), &old);
+            EXPECT_EQ(index.containing(memory.data() + 136, 8, cache), nullptr);
         } else {
             EXPECT_EQ(index.containing(memory.data() + 4104, 8), &replacement);
+            EXPECT_EQ(index.containing(memory.data() + 4104, 8, cache), &replacement);
             reached_success = true;
         }
         EXPECT_EQ(index.containing(memory.data() + 12008, 8), &survivor);

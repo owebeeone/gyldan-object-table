@@ -1,5 +1,5 @@
 if(TARGET gyldan::testing)
-    add_executable(table_tests table_test.cpp extended_test.cpp allocation_probe.cpp)
+    add_executable(table_tests table_test.cpp extended_test.cpp address_cache_test.cpp allocation_probe.cpp)
 else()
     add_executable(table_tests minimal_test.cpp)
 endif()
