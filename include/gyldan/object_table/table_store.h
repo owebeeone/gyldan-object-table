@@ -333,6 +333,8 @@ class TableStore {
     struct Opened {
         Header metadata;
         std::span<const std::byte> bytes;
+        // The checked payload lookup's result, or null when it found nothing or did not run.
+        Access *access = nullptr;
     };
 
     template <class View> Opened open_envelope(const Bytes &location, const View &view) const {
@@ -362,6 +364,7 @@ class TableStore {
                     access->epoch->life.load(std::memory_order_acquire) == Life::abandoned) {
                     throw store::InvalidReference(store::ReferenceFault::no_object);
                 }
+                return {result, bytes, access};
             }
         }
         return {result, bytes};
@@ -688,8 +691,13 @@ class TableStore {
         if (!result.is_null()) {
             const auto opened = open_envelope(result.location_, view);
             static_cast<void>(encoded_self(result.location_, opened, view));
-            if (auto *access = containing(
-                    opened.bytes.data() + opened.metadata.offset.value(), 0, view)) {
+            // The payload address is the one open_envelope looked up with the payload's
+            // extent; a hit there is also the answer for extent zero.
+            auto *access = opened.access;
+            if (access == nullptr) {
+                access = containing(opened.bytes.data() + opened.metadata.offset.value(), 0, view);
+            }
+            if (access != nullptr) {
                 result.origin_ = access->epoch;
             }
         }
