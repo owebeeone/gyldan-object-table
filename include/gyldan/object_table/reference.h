@@ -58,7 +58,7 @@ template <class T, class S> class CopiedRef {
 
 template <class T, class S> class FixedRef {
     typename S::base_store::template fixed_ref<std::byte> location_{};
-    typename S::fixed_origin origin_;
+    typename S::fixed_origin origin_{};
     template <class, class> friend class FixedRef;
     template <class, class, bool> friend class StoredRef;
     friend S;

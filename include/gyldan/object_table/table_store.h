@@ -31,7 +31,12 @@ class TableStore {
         Epoch(typename Base::transaction &tx) : base(&tx), number(tx.number()) {}
     };
     template <class, class> friend class FixedRef;
-    using fixed_origin = std::shared_ptr<const Epoch>;
+    // A fixed reference's creation epoch, or null. Not owning: an origin is only ever set
+    // together with an Access holding the same epoch, and access_ keeps every Access for
+    // the life of this table. A reference is used only with the table that made it (no
+    // cross-table exchange; the table outlives its views and leases), so its origin is alive
+    // whenever check_origin reads it.
+    using fixed_origin = const Epoch *;
 
     struct Access {
         std::uintptr_t first = 0;
@@ -559,7 +564,7 @@ class TableStore {
         auto [made, access] = make<T>(tx, std::forward<F>(initialise));
         fixed_ref<T> reference;
         reference.location_ = access->location;
-        reference.origin_ = tx.epoch_;
+        reference.origin_ = tx.epoch_.get();
         return {std::move(reference), lease(tx, &made.ref.read(tx.base())->object, access)};
     }
 
@@ -635,7 +640,7 @@ class TableStore {
                 prefix->header.offset = offset;
                 prefix->self.store(tx.base(), made.ref);
                 reference.location_ = made.ref;
-                reference.origin_ = tx.epoch_;
+                reference.origin_ = tx.epoch_.get();
                 access = record(tx, bytes.data() + offset, static_cast<std::size_t>(count));
                 access->location = made.ref;
             });
@@ -698,7 +703,7 @@ class TableStore {
                 access = containing(opened.bytes.data() + opened.metadata.offset.value(), 0, view);
             }
             if (access != nullptr) {
-                result.origin_ = access->epoch;
+                result.origin_ = access->epoch.get();
             }
         }
         return result;
