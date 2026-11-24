@@ -8,7 +8,8 @@ Published snapshots keep their previous roots and objects.
 
 Production dependencies are gyldan-base, gyldan-store and gyldan-radix-map.
 There is no generations, file, engine or platform dependency. The default is
-checked; checking is independent of the base allocator. The default radix width
+gyldan-store's `store::default_check`, which is checked; checking is independent
+of the base allocator. The default radix width
 is 64. See [API](dev-docs/API.md), [design](dev-docs/DESIGN.md),
 [probe comparison](dev-docs/PROBE_COMPARISON.md) and [validation](dev-docs/VALIDATION.md).
 The optional [generations integration](dev-docs/GENERATIONS_INTEGRATION.md)
@@ -69,6 +70,10 @@ gyldan-testing enables extended checks. Without it, or with
 `GYLDAN_OBJECT_TABLE_USE_TESTING_SUPPORT=OFF`, the portable model suite needs
 only the three production dependencies and GoogleTest. No GitHub Actions
 workflow is introduced or required.
+
+The `release-unchecked` preset sets the test-only `GYLDAN_TEST_UNCHECKED`
+option, which builds the tests with an unchecked default policy; see the
+gyldan-store README.
 
 Enable the additional generations tests with
 `-DGYLDAN_OBJECT_TABLE_TEST_GENERATIONS=ON` and supply gyldan-generations as a

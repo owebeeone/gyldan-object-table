@@ -1,3 +1,4 @@
+gyldan_test_default_check()
 if(TARGET gyldan::testing)
     add_executable(table_tests table_test.cpp extended_test.cpp address_cache_test.cpp allocation_probe.cpp)
 else()

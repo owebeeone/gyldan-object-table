@@ -6,7 +6,7 @@ requirements remain authoritative. Runtime evidence is in VALIDATION.md.
 
 ## Adapter and ownership
 
-`TableStore<Base, Check = store::Checking::checked, Id = ObjectId>` takes an
+`TableStore<Base, Check = store::default_check, Id = ObjectId>` takes an
 allocation provider by reference in its constructor. `Base` need offer no copied
 objects. `Check` is independent of `Base::checking`. `Id` defaults to the 64-bit
 typed `ObjectId`; a narrow `BasicObjectId<R>` permits exhaustion tests. Base

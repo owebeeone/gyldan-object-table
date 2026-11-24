@@ -265,7 +265,7 @@ TEST(Cost, CopiesOnlyOneObjectAndOneRadixPath) {
     }
     auto before = table.publish(std::move(tx));
     auto writer = table.begin();
-    using E = ot::detail::Envelope<Record, ot::TableStore<gs::TestStore>>;
+    using E = ot::detail::Envelope<Record, ot::TableStore<gs::TestStore, gs::Checking::checked>>;
     const auto type = E::store_type;
     auto &provider = table.base_store_instance();
     auto count = provider.counts(type).creations;
@@ -364,7 +364,7 @@ TEST(Failure, OrdinaryPreparationAllocationsAreAtomic) {
 
 TEST(State, CanonicalStoredStateAndReopen) {
     gs::PlainStore base;
-    using S = ot::TableStore<gs::PlainStore>;
+    using S = ot::TableStore<gs::PlainStore, gs::Checking::checked>;
 
     struct Root {
         typename S::StoredTableState table;
@@ -412,7 +412,7 @@ TEST(Damage, InvalidEnvelopeMetadataAndShortAllocation) {
         EXPECT_THROW(ref.read(tx), gb::Damaged);
     }
     gs::PlainStore base;
-    using S = ot::TableStore<gs::PlainStore>;
+    using S = ot::TableStore<gs::PlainStore, gs::Checking::checked>;
     S table(base);
     auto base_tx = base.begin();
     auto short_bytes = gs::PlainStore::fixed_ref<std::byte>::allocate(
@@ -486,7 +486,7 @@ TEST(State, CheckingPoliciesProduceIdenticalStoredBytes) {
 TEST(Failure, AllocationLimitsAndNamedProviderRefusal) {
     gs::TestStore base(
         gs::AllocationLimits::bounded(gb::ByteCount::bytes(16384), gb::ByteCount::bytes(65536)));
-    using S = ot::TableStore<gs::TestStore>;
+    using S = ot::TableStore<gs::TestStore, gs::Checking::checked>;
     S table(base);
     auto base_tx = base.begin();
     S::transaction tx(table, base_tx);
@@ -534,7 +534,7 @@ TEST(Snapshots, ReadersDoNotWaitForOrObserveWriterChanges) {
 
 TEST(Composition, FixedStructureAboveCopyingAdapter) {
     PlainBase table;
-    using S = ot::TableStore<gs::PlainStore>;
+    using S = ot::TableStore<gs::PlainStore, gs::Checking::checked>;
     using Index = gyldan::radix_map::RadixMap<S, ot::ObjectId, S::ref<Record>>;
     auto tx = table.begin();
     const auto first =

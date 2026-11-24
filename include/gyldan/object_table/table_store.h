@@ -9,9 +9,10 @@
 #include <gyldan/object_table/detail/layout.h>
 #include <gyldan/object_table/reference.h>
 #include <gyldan/radix_map/radix_map.h>
+#include <gyldan/store/default_check.h>
 
 namespace gyldan::object_table {
-template <store::AllocationStore Base, store::Checking Check = store::Checking::checked,
+template <store::AllocationStore Base, store::Checking Check = store::default_check,
           class Id = ObjectId>
 class TableStore {
     using Self = TableStore;
