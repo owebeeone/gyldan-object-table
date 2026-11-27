@@ -13,12 +13,12 @@
 
 namespace gyldan::object_table {
 template <store::AllocationStore Base, store::Checking Check = store::default_check,
-          class Id = ObjectId>
+          class Id = ObjectId, class RadixWidth = radix_map::DirectoryWidth>
 class TableStore {
     using Self = TableStore;
     using Bytes = typename Base::template fixed_ref<std::byte>;
     using Encoded = typename Base::template stored_fixed_ref<std::byte>;
-    using MapType = radix_map::RadixMap<Base, Id, Bytes>;
+    using MapType = radix_map::RadixMap<Base, Id, Bytes, RadixWidth>;
     using Header = detail::Header;
     template <class T> using Envelope = detail::Envelope<T, Self>;
     enum class Life { open, published, abandoned };
