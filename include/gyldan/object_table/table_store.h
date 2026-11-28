@@ -5,10 +5,11 @@
 #include <memory>
 #include <span>
 #include <vector>
+#include <gyldan/base/tree_layout.h>
 #include <gyldan/object_table/detail/address_index.h>
 #include <gyldan/object_table/detail/layout.h>
 #include <gyldan/object_table/reference.h>
-#include <gyldan/radix_map/radix_map.h>
+#include <gyldan/radix_map/runtime_radix_map.h>
 #include <gyldan/store/default_check.h>
 
 namespace gyldan::object_table {
@@ -18,7 +19,7 @@ class TableStore {
     using Self = TableStore;
     using Bytes = typename Base::template fixed_ref<std::byte>;
     using Encoded = typename Base::template stored_fixed_ref<std::byte>;
-    using MapType = radix_map::RadixMap<Base, Id, Bytes, RadixWidth>;
+    using MapType = radix_map::MapForWidth<Base, Id, Bytes, RadixWidth>;
     using Header = detail::Header;
     template <class T> using Envelope = detail::Envelope<T, Self>;
     enum class Life { open, published, abandoned };
@@ -49,6 +50,7 @@ class TableStore {
     };
 
     Base *base_;
+    const base::TreeLayout layout_;
     detail::AddressIndex<Access> addresses_;
     std::vector<std::unique_ptr<Access>> access_;
 
@@ -88,8 +90,16 @@ class TableStore {
         StoredTableState(const StoredTableState &) = delete;
         StoredTableState &operator=(const StoredTableState &) = delete;
 
-        template <class View> TableState load(const View &view) const {
-            const auto root = root_.load(view);
+        template <class View>
+        TableState load(const View &view, base::TreeLayout layout = {}) const {
+            const auto root = [&] {
+                if constexpr (std::same_as<RadixWidth, radix_map::RuntimeWidth>) {
+                    return root_.load(view, {.node_size = layout.radix_node_size});
+                } else {
+                    static_cast<void>(layout);
+                    return root_.load(view);
+                }
+            }();
             const auto raw = next_.value();
             if (raw > std::numeric_limits<typename Id::representation>::max()) {
                 throw base::Damaged(base::Damage::invalid_value);
@@ -135,7 +145,10 @@ class TableStore {
       public:
         using store_type = Self;
 
-        transaction(Self &owner, typename Base::transaction &base, TableState state = {})
+        transaction(Self &owner, typename Base::transaction &base)
+            : transaction(owner, base, owner.empty_state()) {}
+
+        transaction(Self &owner, typename Base::transaction &base, TableState state)
             : owner_(&owner), epoch_(std::make_shared<Epoch>(base)), state_(state),
               resolution_(owner.addresses_) {
             if (&base.owner() != owner.base_) {
@@ -248,7 +261,8 @@ class TableStore {
         void assigned(const void *) const noexcept {}
     };
 
-    explicit TableStore(Base &base) noexcept : base_(&base) {}
+    explicit TableStore(Base &base, base::TreeLayout layout = {}) noexcept
+        : base_(&base), layout_(layout) {}
 
     TableStore(const TableStore &) = delete;
     TableStore &operator=(const TableStore &) = delete;
@@ -257,7 +271,23 @@ class TableStore {
         return *base_;
     }
 
-    published hold(typename Base::published base, TableState state = {}) {
+    base::TreeLayout tree_layout() const noexcept {
+        return layout_;
+    }
+
+    TableState empty_state() const {
+        if constexpr (std::same_as<RadixWidth, radix_map::RuntimeWidth>) {
+            return {Map::empty({.node_size = layout_.radix_node_size})};
+        } else {
+            return {};
+        }
+    }
+
+    published hold(typename Base::published base) {
+        return hold(std::move(base), empty_state());
+    }
+
+    published hold(typename Base::published base, TableState state) {
         if (&base.owner() != base_) {
             throw store::InvalidTransaction(store::TransactionFault::wrong_store);
         }
@@ -280,11 +310,15 @@ class TableStore {
         tx.resolution_.clear();
     }
 
-    byte_count largest_object() const noexcept {
-        const auto limit = base::NumberAccess::raw(base_->largest_object());
+    static byte_count payload_limit(byte_count allocation_limit) noexcept {
+        const auto limit = base::NumberAccess::raw(allocation_limit);
         constexpr auto overhead =
             sizeof(Header) + sizeof(typename Base::template stored_fixed_ref<std::byte>) + 4095;
         return byte_count::bytes(limit > overhead ? limit - overhead : 0);
+    }
+
+    byte_count largest_object() const noexcept {
+        return payload_limit(base_->largest_object());
     }
 
   private:
