@@ -406,6 +406,9 @@ class TableStore {
     }
 
     Access *record(transaction &tx, void *payload, std::size_t size) {
+        if constexpr (requires { base_->space().check_registered_payload(payload); }) {
+            base_->space().check_registered_payload(payload);
+        }
         auto value = std::make_unique<Access>();
         value->first = reinterpret_cast<std::uintptr_t>(payload);
         value->size = size;
