@@ -298,6 +298,9 @@ class TableStore {
 
       public:
         void validate() const {
+            if (!epoch_) {
+                throw store::InvalidReference(store::ReferenceFault::used_after_transaction);
+            }
             if constexpr (delegated) {
                 if (const auto *token = std::get_if<store::ByteWriteLease<Base>>(&access_)) {
                     if (epoch_->life.load(std::memory_order_acquire) != Life::open) {
