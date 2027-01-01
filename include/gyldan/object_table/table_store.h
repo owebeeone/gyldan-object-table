@@ -346,6 +346,15 @@ class TableStore {
         auto *result = value.get();
         access_.push_back(std::move(value));
         addresses_.insert(result->first, result);
+        if constexpr (requires { base_->space().observe_table(access_.size(), sizeof(Access),
+                                                              addresses_.retained_bytes()); }) {
+            static_assert(noexcept(base_->space().observe_table(
+                access_.size(), sizeof(Access), addresses_.retained_bytes())));
+            base_->space().observe_table(access_.size(),
+                                         access_.size() * sizeof(Access) +
+                                             access_.capacity() * sizeof(std::unique_ptr<Access>),
+                                         addresses_.retained_bytes());
+        }
         return result;
     }
 

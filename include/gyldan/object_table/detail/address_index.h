@@ -118,6 +118,11 @@ template <class Value> class AddressIndex {
     }
 
   public:
+    // Writer-only measurement. Include detached nodes and vector capacity.
+    std::size_t retained_bytes() const noexcept {
+        return nodes_.size() * sizeof(Node) + nodes_.capacity() * sizeof(std::unique_ptr<Node>);
+    }
+
     // A bounded cache belongs to one live transaction and this live index.
     // It remembers only floor results, never validation or object visibility.
     // Exact addresses are essential: a smaller allocation can overlap part of
