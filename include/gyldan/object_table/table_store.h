@@ -4,6 +4,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <variant>
 #include <vector>
 #include <gyldan/base/tree_layout.h>
 #include <gyldan/object_table/detail/address_index.h>
@@ -33,12 +34,56 @@ class TableStore {
         Epoch(typename Base::transaction &tx) : base(&tx), number(tx.number()) {}
     };
     template <class, class> friend class FixedRef;
-    // A fixed reference's creation epoch, or null. Not owning: an origin is only ever set
+    // Default fixed reference's creation epoch, or null. An origin is only ever set
     // together with an Access holding the same epoch, and access_ keeps every Access for
     // the life of this table. A reference is used only with the table that made it (no
     // cross-table exchange; the table outlives its views and leases), so its origin is alive
     // whenever check_origin reads it.
-    using fixed_origin = const Epoch *;
+    // Isolated opt-in for a checked provider and an unchecked table. The
+    // provider token pins the original revision. Fixed references own their
+    // creation epoch independently of any address index entry in this mode.
+    static constexpr bool delegated = [] {
+        if constexpr (requires { Base::space_type::delegate_fixed_leases; }) {
+            return Base::space_type::delegate_fixed_leases &&
+                   Base::checking == store::Checking::checked &&
+                   Check == store::Checking::unchecked;
+        }
+        return false;
+    }();
+
+    // Moving a GenerationStore coordinate leaves its source non-null. Keep
+    // the matching origin on both references, including after assignment.
+    struct EpochPin {
+        std::shared_ptr<const Epoch> held;
+        EpochPin() noexcept = default;
+
+        explicit EpochPin(const std::shared_ptr<Epoch> &epoch) noexcept : held(epoch) {}
+
+        EpochPin(const EpochPin &) noexcept = default;
+        EpochPin &operator=(const EpochPin &) noexcept = default;
+
+        explicit operator bool() const noexcept {
+            return static_cast<bool>(held);
+        }
+
+        const Epoch *operator->() const noexcept {
+            return held.get();
+        }
+
+        bool operator==(const std::shared_ptr<Epoch> &other) const noexcept {
+            return held == other;
+        }
+    };
+
+    using fixed_origin = std::conditional_t<delegated, EpochPin, const Epoch *>;
+
+    static fixed_origin origin(const std::shared_ptr<Epoch> &epoch) noexcept {
+        if constexpr (delegated) {
+            return EpochPin(epoch);
+        } else {
+            return epoch.get();
+        }
+    }
 
     struct Access {
         std::uintptr_t first = 0;
@@ -239,14 +284,33 @@ class TableStore {
         friend class TableStore;
         Self *owner_;
         std::shared_ptr<Epoch> epoch_;
-        Access *access_;
+        using Authority =
+            std::conditional_t<delegated, std::variant<Access *, store::ByteWriteLease<Base>>,
+                               Access *>;
+        Authority access_;
 
         lease_context(Self &owner, std::shared_ptr<Epoch> epoch, Access *access)
             : owner_(&owner), epoch_(std::move(epoch)), access_(access) {}
 
+        lease_context(Self &owner, std::shared_ptr<Epoch> epoch, store::ByteWriteLease<Base> bytes)
+            requires delegated
+            : owner_(&owner), epoch_(std::move(epoch)), access_(std::move(bytes)) {}
+
       public:
         void validate() const {
-            owner_->validate_lease(epoch_, access_);
+            if constexpr (delegated) {
+                if (const auto *token = std::get_if<store::ByteWriteLease<Base>>(&access_)) {
+                    if (epoch_->life.load(std::memory_order_acquire) != Life::open) {
+                        throw store::InvalidReference(
+                            store::ReferenceFault::used_after_transaction);
+                    }
+                    token->with_bytes([](std::span<std::byte>) {});
+                } else {
+                    owner_->validate_lease(epoch_, std::get<Access *>(access_));
+                }
+            } else {
+                owner_->validate_lease(epoch_, access_);
+            }
         }
 
         template <class V> void validate_assignment(const V &value) const {
@@ -346,10 +410,12 @@ class TableStore {
         auto *result = value.get();
         access_.push_back(std::move(value));
         addresses_.insert(result->first, result);
-        if constexpr (requires { base_->space().observe_table(access_.size(), sizeof(Access),
-                                                              addresses_.retained_bytes()); }) {
-            static_assert(noexcept(base_->space().observe_table(
-                access_.size(), sizeof(Access), addresses_.retained_bytes())));
+        if constexpr (requires {
+                          base_->space().observe_table(access_.size(), sizeof(Access),
+                                                       addresses_.retained_bytes());
+                      }) {
+            static_assert(noexcept(base_->space().observe_table(access_.size(), sizeof(Access),
+                                                                addresses_.retained_bytes())));
             base_->space().observe_table(access_.size(),
                                          access_.size() * sizeof(Access) +
                                              access_.capacity() * sizeof(std::unique_ptr<Access>),
@@ -451,7 +517,7 @@ class TableStore {
         return std::launder(reinterpret_cast<const T *>(pointer));
     }
 
-    template <class T, class F> auto make(transaction &tx, F &&initialise) {
+    template <class T, bool Fixed = false, class F> auto make(transaction &tx, F &&initialise) {
         static_assert(base::StoreObject<T>);
         if constexpr (alignof(T) > 4096) {
             throw store::AllocationRefused(store::AllocationFault::alignment_too_large);
@@ -469,12 +535,16 @@ class TableStore {
                 envelope.header.size = static_cast<std::uint64_t>(sizeof(T));
                 envelope.header.created = base::NumberAccess::raw(tx.number());
                 envelope.header.offset = static_cast<std::uint64_t>(offsetof(E, object));
-                access = record(tx, &envelope.object, sizeof(T));
+                if constexpr (!Fixed || !delegated) {
+                    access = record(tx, &envelope.object, sizeof(T));
+                }
                 std::invoke(initialise, envelope.object);
             });
             auto location = made.ref.template as<std::byte>();
             made.object.slot(&E::encoded_self).store(location);
-            access->location = location;
+            if constexpr (!Fixed || !delegated) {
+                access->location = location;
+            }
             return std::tuple{std::move(made), access};
         } catch (...) {
             if (access != nullptr) {
@@ -605,11 +675,16 @@ class TableStore {
 
     template <class T, class F>
     store::Created<fixed_ref<T>, T, Self> create_fixed(transaction &tx, F &&initialise) {
-        auto [made, access] = make<T>(tx, std::forward<F>(initialise));
+        auto [made, access] = make<T, true>(tx, std::forward<F>(initialise));
         fixed_ref<T> reference;
-        reference.location_ = access->location;
-        reference.origin_ = tx.epoch_.get();
-        return {std::move(reference), lease(tx, &made.ref.read(tx.base())->object, access)};
+        reference.location_ = made.ref.template as<std::byte>();
+        reference.origin_ = origin(tx.epoch_);
+        if constexpr (delegated) {
+            auto writable = write_fixed(reference, tx);
+            return {std::move(reference), std::move(writable)};
+        } else {
+            return {std::move(reference), lease(tx, &made.ref.read(tx.base())->object, access)};
+        }
     }
 
     template <class T> auto copy_fixed(transaction &tx, const T &source) {
@@ -639,11 +714,20 @@ class TableStore {
             base::NumberAccess::raw(tx.number())) {
             throw store::InvalidReference(store::ReferenceFault::holder_not_own);
         }
-        auto *access = containing(pointer, sizeof(T), tx);
-        if (access == nullptr) {
-            throw store::InvalidReference(store::ReferenceFault::holder_not_own);
+        if constexpr (delegated) {
+            if (reference.origin_ != tx.epoch_) {
+                throw store::InvalidReference(store::ReferenceFault::holder_not_own);
+            }
+            auto token = reference.location_.write_bytes(tx.base());
+            return store::LeaseAccess::object<T, Self>({*this, tx.epoch_, std::move(token)},
+                                                       const_cast<T *>(pointer));
+        } else {
+            auto *access = containing(pointer, sizeof(T), tx);
+            if (access == nullptr) {
+                throw store::InvalidReference(store::ReferenceFault::holder_not_own);
+            }
+            return lease(tx, pointer, access);
         }
-        return lease(tx, pointer, access);
     }
 
     store::AllocatedBytes<Self> allocate(transaction &tx, byte_count size, alignment align) {
@@ -675,6 +759,7 @@ class TableStore {
             Bytes::allocate(tx.base(), byte_count::bytes(count + offset), storage_alignment);
         Access *access = nullptr;
         fixed_ref<std::byte> reference;
+        std::byte *payload_start = nullptr;
         try {
             made.object.with_bytes([&](auto bytes) {
                 auto *prefix = std::construct_at(reinterpret_cast<Prefix *>(bytes.data()));
@@ -684,10 +769,20 @@ class TableStore {
                 prefix->header.offset = offset;
                 prefix->self.store(tx.base(), made.ref);
                 reference.location_ = made.ref;
-                reference.origin_ = tx.epoch_.get();
-                access = record(tx, bytes.data() + offset, static_cast<std::size_t>(count));
-                access->location = made.ref;
+                reference.origin_ = origin(tx.epoch_);
+                payload_start = bytes.data() + offset;
+                if constexpr (!delegated) {
+                    access = record(tx, payload_start, static_cast<std::size_t>(count));
+                    access->location = made.ref;
+                }
             });
+            if constexpr (delegated) {
+                return {reference,
+                        store::LeaseAccess::bytes<Self>(
+                            {*this, tx.epoch_, std::move(made.object)},
+                            {payload_start, static_cast<std::size_t>(count)}),
+                        size};
+            }
             return {reference,
                     store::LeaseAccess::bytes<Self>({*this, tx.epoch_, access},
                                                     {reinterpret_cast<std::byte *>(access->first),
@@ -740,6 +835,14 @@ class TableStore {
         if (!result.is_null()) {
             const auto opened = open_envelope(result.location_, view);
             static_cast<void>(encoded_self(result.location_, opened, view));
+            if constexpr (delegated) {
+                if constexpr (std::same_as<View, transaction>) {
+                    if (opened.metadata.created.value() == base::NumberAccess::raw(view.number())) {
+                        result.origin_ = origin(view.epoch_);
+                    }
+                }
+                return result;
+            }
             // The payload address is the one open_envelope looked up with the payload's
             // extent; a hit there is also the answer for extent zero.
             auto *access = opened.access;
@@ -747,7 +850,7 @@ class TableStore {
                 access = containing(opened.bytes.data() + opened.metadata.offset.value(), 0, view);
             }
             if (access != nullptr) {
-                result.origin_ = access->epoch.get();
+                result.origin_ = origin(access->epoch);
             }
         }
         return result;
@@ -760,6 +863,16 @@ class TableStore {
         }
         const auto bytes = read_bytes(reference, tx);
         const auto h = header(reference.location_, tx);
+        if constexpr (delegated) {
+            if (h.created.value() != base::NumberAccess::raw(tx.number()) ||
+                reference.origin_ != tx.epoch_) {
+                throw store::InvalidReference(store::ReferenceFault::holder_not_own);
+            }
+            auto token = reference.location_.write_bytes(tx.base());
+            return store::LeaseAccess::bytes<Self>(
+                {*this, tx.epoch_, std::move(token)},
+                {const_cast<std::byte *>(bytes.data()), bytes.size()});
+        }
         auto *access = containing(bytes.data(), bytes.size(), tx);
         if (h.created.value() != base::NumberAccess::raw(tx.number()) || access == nullptr) {
             throw store::InvalidReference(store::ReferenceFault::holder_not_own);
@@ -774,8 +887,8 @@ class TableStore {
                          bool writing) const {
         view_check(view);
         if constexpr (Check == store::Checking::checked) {
-            auto *access = containing(
-                field, static_cast<std::size_t>(base::NumberAccess::raw(extent)), view);
+            auto *access =
+                containing(field, static_cast<std::size_t>(base::NumberAccess::raw(extent)), view);
             if (access == nullptr) {
                 // A fresh adapter may read an already-published owner's state.
                 // No arbitrary first-read cache is built. The caller must have
@@ -816,7 +929,7 @@ class TableStore {
 
   private:
     template <class T> void check_origin(const fixed_ref<T> &reference) const {
-        if constexpr (Check == store::Checking::checked) {
+        if constexpr (delegated || Check == store::Checking::checked) {
             if (reference.origin_ &&
                 reference.origin_->life.load(std::memory_order_acquire) == Life::abandoned) {
                 throw store::InvalidReference(store::ReferenceFault::used_after_transaction);
